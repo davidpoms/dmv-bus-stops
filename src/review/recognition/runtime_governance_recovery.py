@@ -11,7 +11,8 @@ from dataclasses import asdict
 import hashlib
 import hmac
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import secrets
 import sqlite3
 from uuid import UUID, uuid4
@@ -353,7 +354,30 @@ def _scope(config, control, target):
         auth_epoch=metadata[0]['auth_epoch'], mfa_epoch=mfa['epoch'], audit=_boundary(control)), binding, mfa, email
 
 
-def _validate_scope(scope):
+def _recorded_database_path(value):
+    """Validate a recorded path lexically, without looking it up on this host."""
+    from .runtime_enrollment import _text
+    _text(value, 4096)
+    if value.startswith('/'):
+        path = PurePosixPath(value)
+        # Match the live lexical checks without changing the POSIX filename.
+        normalized = value.replace('\\', '/')
+        require(path.anchor == '/' and '//' not in normalized and '/./' not in normalized
+                and '/../' not in normalized and not normalized.endswith(('/', '/.', '/..')),
+                'runtime_enrollment_path_invalid')
+    else:
+        path = PureWindowsPath(value)
+        require(re.fullmatch(r'[A-Za-z]:', path.drive) is not None, 'runtime_enrollment_path_invalid')
+        for part in path.parts[1:]:
+            require(not part.endswith((' ', '.')) and not re.search(r'[<>:"|?*\x00-\x1f]', part)
+                    and not re.fullmatch(r'CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3]',
+                                         part.partition('.')[0].rstrip(' ').upper()),
+                    'runtime_enrollment_path_invalid')
+    require(path.is_absolute() and len(path.parts) > 1 and '..' not in path.parts and str(path) == value,
+            'runtime_enrollment_path_invalid')
+
+
+def _validate_scope(scope, *, offline=False):
     fields(scope, _SCOPE_FIELDS)
     for name in ('installation_id','target_id'):
         require(str(UUID(scope[name])) == scope[name], 'recovery_scope')
@@ -365,7 +389,7 @@ def _validate_scope(scope):
     from .runtime_validation import _physical
     fields(scope['physical'], ('target','control'))
     for value in scope['physical'].values():
-        _physical(value)
+        _physical(value, database_path=_recorded_database_path if offline else None)
     fields(scope['audit'], ('sequence','sha256')); _sha(scope['audit']['sha256'])
 
 
@@ -532,10 +556,11 @@ def _final_files(config, control, target, expected, root):
             'recovery_target_write')
 
 
-def validate_plan(plan):
+def validate_plan(plan, *, offline=False):
     fields(plan, ('format','id','old_root','new_root','recovery_key_sha256','scope','reason','created_at_utc','expires_at_utc'))
     require(plan['format'] == PLAN_FORMAT and str(UUID(plan['id'])) == plan['id'], 'recovery_plan')
-    _root_value(plan['old_root']); _root_value(plan['new_root']); _validate_scope(plan['scope']); _lifetime(plan)
+    _root_value(plan['old_root']); _root_value(plan['new_root'])
+    _validate_scope(plan['scope'], offline=offline); _lifetime(plan)
     _sha(plan['recovery_key_sha256'])
     require(plan['old_root']['public_key'] != plan['new_root']['public_key']
             and all(plan['old_root'][k] == plan['new_root'][k] for k in ('format','mandate','installation_id','owner_id'))
@@ -545,18 +570,18 @@ def validate_plan(plan):
     return plan
 
 
-def signing_bytes(plan):
-    validate_plan(plan)
+def signing_bytes(plan, *, offline=False):
+    validate_plan(plan, offline=offline)
     return DOMAIN+canonical(plan).encode('utf-8')
 
 
-def _verify_signature(key, plan, envelope):
+def _verify_signature(key, plan, envelope, *, offline=False):
     fields(envelope, ('serialized_approval','signature'))
     require(envelope['serialized_approval'] == canonical(plan), 'recovery_exact_plan_required')
     signature = base64.b64decode(envelope['signature'], validate=True)
     require(len(signature) == 64 and base64.b64encode(signature).decode() == envelope['signature'], 'recovery_signature')
     try:
-        Ed25519PublicKey.from_public_bytes(_public(key['public_key'])).verify(signature, signing_bytes(plan))
+        Ed25519PublicKey.from_public_bytes(_public(key['public_key'])).verify(signature, signing_bytes(plan, offline=offline))
     except Exception:
         raise a.AdminError('recovery_signature', 403) from None
 

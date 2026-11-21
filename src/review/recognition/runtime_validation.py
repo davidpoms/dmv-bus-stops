@@ -46,10 +46,10 @@ def _utc_now():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def _physical(value):
+def _physical(value, *, database_path=None):
     fields(value, ('hostname', 'database', 'device', 'inode'))
     enrollment._text(value['hostname'], 255)
-    enrollment._path(value['database'])
+    (enrollment._path if database_path is None else database_path)(value['database'])
     for key in ('device', 'inode'):
         a.need(type(value[key]) is int, 'runtime_identity_integer_required', 503)
         r._check_decimal(str(value[key]), inode=key == 'inode')

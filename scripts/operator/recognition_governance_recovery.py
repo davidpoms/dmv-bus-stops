@@ -70,7 +70,7 @@ def sign(private_key, public_key, plan_file, output):
     private_key = operator._outside_repository(private_key)
     operator._protected(private_key, private=True)
     key_scope = recovery.validate_key(_read(public_key))
-    plan = recovery.validate_plan(_read(plan_file))
+    plan = recovery.validate_plan(_read(plan_file), offline=True)
     operator.require(plan['recovery_key_sha256'] == operator.digest(key_scope)
         and all(plan['scope'][k] == key_scope[k] for k in ('installation_id', 'owner_id')))
     output = operator._path(output)
@@ -88,8 +88,8 @@ def sign(private_key, public_key, plan_file, output):
     stamp = recovery._now()
     operator.require(a.timestamp(plan['created_at_utc']) <= a.timestamp(stamp) < a.timestamp(plan['expires_at_utc']))
     envelope = dict(serialized_approval=operator.canonical(plan),
-                    signature=base64.b64encode(key.sign(recovery.signing_bytes(plan))).decode())
-    recovery._verify_signature(key_scope, plan, envelope)
+                    signature=base64.b64encode(key.sign(recovery.signing_bytes(plan, offline=True))).decode())
+    recovery._verify_signature(key_scope, plan, envelope, offline=True)
     operator._publish(output, operator.canonical(envelope).encode())
     return dict(state='RECOVERY_CUTOVER_SIGNED_OFFLINE', plan_sha256=operator.digest(plan))
 

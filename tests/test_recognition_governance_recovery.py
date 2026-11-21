@@ -635,6 +635,48 @@ class GovernanceRecoveryTests(unittest.TestCase):
             envelope = load(output.read_text())
             self.assertEqual({'serialized_approval','signature'}, set(envelope))
             recovery._verify_signature(self.recovery_key, plan, envelope)
+
+            linux_plan = deepcopy(plan)
+            for side in ('target', 'control'):
+                linux_plan['scope']['physical'][side]['database'] = f'/srv/synthetic/{side}.db'
+            linux_payload, linux_output = folder/'linux-plan.json', folder/'linux-signed.json'
+            original = canonical(linux_plan).encode('utf-8')
+            linux_payload.touch(mode=0o600, exist_ok=False)
+            linux_payload.write_bytes(original)
+            reviewed = hashlib.sha256(original).hexdigest()
+            if os.name == 'nt':
+                with self.assertRaisesRegex(a.AdminError, 'runtime_enrollment_path_invalid'):
+                    recovery.validate_plan(linux_plan)
+            with patch.object(operator, '_password', return_value=password), redirect_stdout(logs):
+                with patch('builtins.input', return_value='0'*64):
+                    with self.assertRaises(ValueError):
+                        tool.sign(private_path, public_path, linux_payload, linux_output)
+                with patch('builtins.input', return_value=reviewed):
+                    with patch.object(recovery, '_now', return_value=linux_plan['expires_at_utc']):
+                        with self.assertRaises(ValueError):
+                            tool.sign(private_path, public_path, linux_payload, linux_output)
+                    with patch('cryptography.hazmat.primitives.serialization.load_pem_private_key', return_value=self.b):
+                        with self.assertRaises(ValueError):
+                            tool.sign(private_path, public_path, linux_payload, linux_output)
+                    self.assertFalse(linux_output.exists())
+                    tool.sign(private_path, public_path, linux_payload, linux_output)
+            linux_envelope = load(linux_output.read_text(encoding='utf-8'))
+            self.assertEqual(original, linux_payload.read_bytes())
+            self.assertEqual(original, linux_envelope['serialized_approval'].encode('utf-8'))
+            self.assertEqual(reviewed, digest(linux_plan))
+            recovery._verify_signature(self.recovery_key, linux_plan, linux_envelope, offline=True)
+            modified = dict(linux_plan, reason='different synthetic plan')
+            with self.assertRaisesRegex(ValueError, 'recovery_exact_plan_required'):
+                recovery._verify_signature(
+                    self.recovery_key, linux_plan,
+                    dict(linux_envelope, serialized_approval=canonical(modified)), offline=True)
+            signature = bytearray(base64.b64decode(linux_envelope['signature']))
+            signature[0] ^= 1
+            with self.assertRaisesRegex(a.AdminError, 'recovery_signature'):
+                recovery._verify_signature(
+                    self.recovery_key, linux_plan,
+                    dict(linux_envelope, signature=base64.b64encode(signature).decode('ascii')), offline=True)
+
             recovery.cutover(self.config, envelope, approved_plan_sha256=digest(plan))
             with self.assertRaises(ValueError):
                 tool.sign(private_path, public_path, payload, output)
@@ -810,6 +852,28 @@ class RecoveryEmailTests(unittest.TestCase):
 
 
 class RecoveryToolTests(unittest.TestCase):
+    def test_recorded_database_path_validates_without_host_filesystem(self):
+        for path in (
+            '/srv/example/target.db', r'/srv/example/control\archive.db',
+            r'C:\stores\control.db', r'd:\stores\control.db',
+        ):
+            with self.subTest(path=path):
+                recovery._recorded_database_path(path)
+        for path in (
+            'relative.db', '/srv/../target.db', '/srv/./target.db', '/srv//target.db',
+            '/srv/target.db/', '//server/share/target.db', r'/srv\..\target.db',
+            r'/srv\data\..', r'/srv\.\target.db', r'/srv\\target.db',
+            r'C:target.db', r'1:\target.db', r'C:\stores\..\target.db',
+            r'C:\stores\.\target.db', r'C:\stores\\target.db', 'C:/stores/target.db',
+            r'\\server\share\target.db', r'\\?\C:\stores\target.db',
+            r'C:\stores\target.db:stream', r'C:\stores\NUL.db', r'C:\stores\target.db.',
+            'C:\\stores\\COM\u00b9.db', 'C:\\stores\\LPT\u00b2.db',
+            'C:\\stores\\com\u00b3.tar.gz', 'C:\\LPT\u00b9\\target.db',
+            'C:\\stores\\target.db ', '/', 'C:\\',
+        ):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'runtime_enrollment_path_invalid'):
+                recovery._recorded_database_path(path)
+
     def test_posix_publication_syncs_directory_parent(self):
         from unittest.mock import MagicMock
         from scripts.operator import recognition_governance as operator
