@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -51,9 +52,15 @@ class RemoteTransferTests(unittest.TestCase):
         exec(HELPERS, self.program)
         self.enterContext(patch.object(Path, 'home', return_value=self.home))
         if os.name == 'nt':
-            # This helper runs on POSIX in deployment. Keep real Windows I/O and
-            # separately test the POSIX ownership/mode predicate with fake stat.
-            self.program['protect'] = lambda *args, **kwargs: None
+            # Exercise native link counts and file types on Windows. The
+            # POSIX mode and ownership predicate is tested separately below.
+            def protect_windows(path, directory=False, private=False):
+                info = path.lstat()
+                valid = stat.S_ISDIR(info.st_mode) if directory else (
+                    stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+                self.program['need'](valid, 'unsafe_permissions')
+
+            self.program['protect'] = protect_windows
         self.run_step('new')
 
     def run_step(self, verb, transfer_hash='-', plan_hash='-'):
@@ -85,9 +92,143 @@ class RemoteTransferTests(unittest.TestCase):
         envelope_hash = self.put(self.token + '.part', envelope)
         self.assertEqual(envelope_hash, self.run_step('finish-envelope', envelope_hash, plan_hash)['sha256'])
         self.assertEqual(envelope, final.read_bytes())
+        self.assertEqual(1, final.stat().st_nlink)
+        self.assertFalse((self.path / (self.token + '.part')).exists())
         with self.assertRaisesRegex(self.program['Rejected'], 'destination_exists'):
             self.run_step('reserve-envelope', plan_hash=plan_hash)
         self.assertEqual(envelope, final.read_bytes())
+
+    def test_interrupted_upload_does_not_publish_and_retry_uses_new_part(self):
+        self.run_step('reserve-dummy')
+        interrupted = self.token + '.part'
+        complete = b'synthetic finished upload'
+        self.put(interrupted, complete[:4])
+        with self.assertRaisesRegex(self.program['Rejected'], 'upload_hash_mismatch'):
+            self.run_step('finish-dummy', sha256(complete))
+        final = self.path / 'dummy.txt'
+        self.assertFalse(final.exists())
+
+        self.token = 'c' * 32
+        self.run_step('reserve-dummy')
+        self.run_step('finish-dummy', self.put(self.token + '.part', complete))
+        self.assertEqual(complete, final.read_bytes())
+        self.assertEqual(1, final.stat().st_nlink)
+        self.assertEqual(complete[:4], (self.path / interrupted).read_bytes())
+
+    def test_publication_race_preserves_destination_and_staged_bytes(self):
+        self.run_step('reserve-dummy')
+        partial = self.token + '.part'
+        upload_hash = self.put(partial, b'staged bytes')
+        publish = self.program['publish_noreplace']
+
+        def publish_after_competitor(source, final):
+            final.write_bytes(b'first publisher')
+            publish(source, final)
+
+        with patch.dict(self.program, publish_noreplace=publish_after_competitor):
+            with self.assertRaises(FileExistsError):
+                self.run_step('finish-dummy', upload_hash)
+        self.assertEqual(b'first publisher', (self.path / 'dummy.txt').read_bytes())
+        self.assertEqual(b'staged bytes', (self.path / partial).read_bytes())
+
+    def test_lost_acknowledgement_leaves_single_link_and_retry_refuses(self):
+        self.run_step('reserve-dummy')
+        partial = self.token + '.part'
+        content = b'verified before acknowledgement was lost'
+        upload_hash = self.put(partial, content)
+        publish = self.program['publish_noreplace']
+
+        def publish_then_interrupt(source, final):
+            publish(source, final)
+            raise InterruptedError
+
+        with patch.dict(self.program, publish_noreplace=publish_then_interrupt):
+            with self.assertRaises(InterruptedError):
+                self.run_step('finish-dummy', upload_hash)
+        final = self.path / 'dummy.txt'
+        self.assertEqual(content, final.read_bytes())
+        self.assertEqual(1, final.stat().st_nlink)
+        self.assertFalse((self.path / partial).exists())
+        with self.assertRaisesRegex(self.program['Rejected'], 'destination_exists'):
+            self.run_step('finish-dummy', upload_hash)
+        self.assertEqual(content, final.read_bytes())
+
+    def test_interruption_before_link_preserves_part(self):
+        self.run_step('reserve-dummy')
+        partial = self.path / (self.token + '.part')
+        raw = b'verified before publication'
+        upload_hash = self.put(partial.name, raw)
+        with patch.object(os, 'link', side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.run_step('finish-dummy', upload_hash)
+        self.assertFalse((self.path / 'dummy.txt').exists())
+        self.assertEqual(raw, partial.read_bytes())
+        self.assertEqual(1, partial.stat().st_nlink)
+
+    def test_interruption_after_link_leaves_both_names_and_retry_refuses(self):
+        self.run_step('reserve-dummy')
+        partial = self.path / (self.token + '.part')
+        final = self.path / 'dummy.txt'
+        raw = b'verified before cleanup'
+        upload_hash = self.put(partial.name, raw)
+        with patch.object(Path, 'unlink', side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.run_step('finish-dummy', upload_hash)
+        self.assertTrue(os.path.samefile(partial, final))
+        with self.assertRaisesRegex(self.program['Rejected'], 'unsafe_permissions'):
+            self.program['read'](final)
+        for verb in ('reserve-dummy', 'finish-dummy'):
+            with self.assertRaisesRegex(self.program['Rejected'], 'destination_exists'):
+                self.run_step(verb, upload_hash)
+        for path in (partial, final):
+            self.assertEqual(raw, path.read_bytes())
+            self.assertEqual(2, path.stat().st_nlink)
+
+    def test_final_link_count_is_checked_after_cleanup(self):
+        self.run_step('reserve-dummy')
+        partial = self.path / (self.token + '.part')
+        final = self.path / 'dummy.txt'
+        extra = self.path / 'extra.part'
+        upload_hash = self.put(partial.name, b'verified dummy bytes')
+        publish = self.program['publish_noreplace']
+
+        def add_link_after_cleanup(source, destination):
+            publish(source, destination)
+            os.link(destination, extra)
+
+        with patch.dict(self.program, publish_noreplace=add_link_after_cleanup):
+            with self.assertRaisesRegex(self.program['Rejected'], 'unsafe_permissions'):
+                self.run_step('finish-dummy', upload_hash)
+        self.assertFalse(partial.exists())
+        self.assertTrue(os.path.samefile(final, extra))
+        self.assertEqual(2, final.stat().st_nlink)
+
+    def test_final_digest_and_missing_file_fail_closed(self):
+        for label in ('published_hash_mismatch', 'published_artifact_missing'):
+            with self.subTest(label=label):
+                self.identifier = 'c' * 32 if label == 'published_hash_mismatch' else 'd' * 32
+                self.path = self.path.parent / self.identifier
+                self.run_step('new')
+                self.run_step('reserve-dummy')
+                partial = self.path / (self.token + '.part')
+                final = self.path / 'dummy.txt'
+                raw = b'verified dummy bytes'
+                upload_hash = self.put(partial.name, raw)
+                read = self.program['read']
+
+                def read_after_cleanup(path):
+                    if path == final:
+                        self.assertFalse(partial.exists())
+                        if label == 'published_artifact_missing':
+                            raise FileNotFoundError
+                        return b'unexpected dummy bytes'
+                    return read(path)
+
+                with patch.dict(self.program, read=read_after_cleanup):
+                    with self.assertRaisesRegex(self.program['Rejected'], label):
+                        self.run_step('finish-dummy', upload_hash)
+                self.assertEqual(raw, final.read_bytes())
+                self.assertEqual(1, final.stat().st_nlink)
 
     def test_expired_low_budget_and_noncanonical_plans_rejected(self):
         now = datetime.now(timezone.utc)
@@ -109,7 +250,8 @@ class RemoteTransferTests(unittest.TestCase):
         program = {}
         exec(HELPERS, program)
         for kind, mode, owner, links in ((True, 0o40775, 42, 1), (True, 0o120700, 42, 1),
-                                          (False, 0o100600, 42, 2), (False, 0o100600, 43, 1)):
+                                          (False, 0o100600, 42, 2), (False, 0o100600, 43, 1),
+                                          (False, 0o100664, 42, 1)):
             item = SimpleNamespace(lstat=lambda: SimpleNamespace(st_mode=mode, st_uid=owner, st_nlink=links))
             with self.subTest(mode=mode, owner=owner, links=links), patch.object(os, 'geteuid', return_value=42, create=True):
                 with self.assertRaisesRegex(program['Rejected'], 'unsafe_permissions'):
@@ -200,6 +342,23 @@ $decoded = ConvertFrom-Json -InputObject $native.Output
 if ($native.ExitCode -ne 0 -or $decoded.Count -ne 3 -or $decoded[0] -cne 'space value' -or
     $decoded[1] -cne 'quote"value' -or $decoded[2] -cne 'trail\') {
     throw 'native argument quoting changed subprocess arguments'
+}
+& {
+    function Invoke-TransferSsh {
+        ConvertTo-Json -Compress @{ok=$false; code=$code}
+    }
+    $approved = @('destination_exists', 'unsafe_permissions', 'remote_artifact_or_io',
+                  'published_artifact_missing', 'published_hash_mismatch')
+    foreach ($code in ($approved + 'synthetic private path /not/logged')) {
+        $expected = if ($code -in $approved) { $code } else { 'unexpected_remote_response' }
+        try {
+            Invoke-RemoteStep 'finish-dummy' ('a' * 32)
+            throw 'publication failure was accepted'
+        }
+        catch {
+            if ($_.Exception.Message -cne "DMV_TRANSFER:$expected") { throw }
+        }
+    }
 }
 function Invoke-TransferSsh([string]$Command) {
     if ($Command -cnotmatch "base64\.b64decode\('([A-Za-z0-9+/=]+)'\)") {

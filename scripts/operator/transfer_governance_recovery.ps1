@@ -43,6 +43,11 @@ def protect(path, directory=False, private=False):
 def absent(path):
     need(not path.exists() and not path.is_symlink(), "destination_exists")
 
+def publish_noreplace(partial, final):
+    # Link exclusively on NFS. If linking or cleanup fails, do not touch final.
+    os.link(partial, final, follow_symlinks=False)
+    partial.unlink()
+
 def read(path):
     protect(path)
     with path.open("rb") as source:
@@ -121,10 +126,14 @@ def main():
         need(len(signature) == 64 and base64.b64encode(signature).decode("ascii") == value["signature"],
              "invalid_signature_encoding")
         _, remaining = check_plan(attempt, plan_hash, 180)
-    # Same-directory exclusive publication. link fails if the destination exists.
-    os.link(partial, final, follow_symlinks=False)
-    partial.unlink()
-    return {"sha256": digest(raw), "remaining": remaining}
+    publish_noreplace(partial, final)
+    # A final file is usable only after cleanup and a fresh single-link check.
+    try:
+        final_hash = digest(read(final))
+    except FileNotFoundError:
+        raise Rejected("published_artifact_missing") from None
+    need(final_hash == expected, "published_hash_mismatch")
+    return {"sha256": final_hash, "remaining": remaining}
 
 try:
     print(json.dumps({"ok": True, **main()}))
@@ -224,7 +233,7 @@ function Invoke-RemoteStep([string]$Verb, [string]$Id, [string]$Token = '-',
         $known = @('unsafe_permissions', 'destination_exists', 'artifact_size', 'noncanonical_json',
                    'invalid_plan', 'invalid_time', 'insufficient_time', 'plan_hash_mismatch',
                    'upload_hash_mismatch', 'envelope_plan_mismatch', 'invalid_signature_encoding',
-                   'remote_artifact_or_io')
+                   'remote_artifact_or_io', 'published_artifact_missing', 'published_hash_mismatch')
         if ($known -ccontains $reply.code) { Stop-Transfer $reply.code }
         Stop-Transfer 'unexpected_remote_response'
     }

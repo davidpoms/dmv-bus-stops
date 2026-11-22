@@ -26,9 +26,10 @@ signed envelope as sensitive while it is usable.
   mode of the home directory and uses private, owner-only directories under
   `/home/davidpoms/.dmv-recovery-transfer`. A group-writable home such as mode
   `0775` fails this check. Resolve that separately in the operator console.
-- PythonAnywhere must provide `python3` and support hard links on the staging
-  filesystem. The SSH credential is an account credential. The coordinator's
-  fixed paths do not restrict what the server grants to that key.
+- PythonAnywhere must provide `python3` and support exclusive hard-link creation
+  on the staging filesystem. The dummy rehearsal exercises that operation.
+  The SSH credential is an account credential. The coordinator's fixed paths
+  do not restrict what the server grants to that key.
 
 [PythonAnywhere SSH access](https://help.pythonanywhere.com/pages/SSHAccess/)
 
@@ -94,13 +95,41 @@ Cryptographic admission, current scope, audit freshness and production
 execution are evaluated by the existing recovery ceremony. Transport verification
 never invokes it or publishes a governance certificate.
 
-Each transfer stages a unique temporary file. Final names are exclusive, and
-remote publication uses a same-directory hard link. If a remote transfer is
-interrupted, a private temporary file can remain. If an acknowledgement is
-lost, check the final file and digest manually before deciding what happened.
-Leave an existing final artifact intact. Use a fresh attempt if the plan expires
-or scope changes. Failed host-key checks, missing agent credentials, unsafe
-permissions, insufficient time, and hash mismatches stop the transfer.
+Each transfer stages a unique temporary file. The host verifies the upload
+before creating the final name with an exclusive hard link on NFS. It then
+removes the temporary name. Success requires a fresh check of the final
+file's type, ownership, permissions, single-link count, and full SHA-256.
+A failure or interruption can leave the final name absent, the final file
+with two links, or a complete single-link final file whose acknowledgement
+was lost. The coordinator leaves the final file alone and refuses to
+overwrite it on retry.
+
+If a transfer fails or its acknowledgement is lost, use this read-only check
+in the existing host console before retrying. Substitute the reported attempt
+ID. Use `dummy.txt` instead of `authorization.json` for a rehearsal.
+
+```bash
+dir="$HOME/.dmv-recovery-transfer/<attempt-id>"
+if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+    find "$dir" -mindepth 1 -maxdepth 1 -printf '%f type=%y links=%n inode=%i\n'
+    if [ -f "$dir/authorization.json" ] && [ ! -L "$dir/authorization.json" ]; then
+        stat -c 'type=%F owner=%u mode=%a links=%h inode=%i' -- "$dir/authorization.json"
+        sha256sum -- "$dir/authorization.json"
+    fi
+else
+    printf '%s\n' 'STOP: attempt directory missing or unsafe'
+fi
+```
+
+- A protected regular final file owned by the custodian, with one hard link
+  and the expected full digest, can be treated as delivered. Recheck the deadline and scope before considering any
+  separately authorized operation.
+- If the final name is absent, a new upload reserves a fresh temporary name.
+  Retry only if the same plan is still current and meets the time budget.
+- If the final name exists but has the wrong type, digest, or link count,
+  preserve all files and stop for review. An interruption between linking
+  and unlinking may leave the final and a temporary file sharing an inode.
+  Do not use that envelope or remove either name as part of a retry.
 
 The UTC log contains event labels, attempt IDs, full artifact digests, elapsed
 times and sanitized error codes. If SSH fails, check the stored host pin and
