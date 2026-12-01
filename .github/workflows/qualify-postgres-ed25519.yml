@@ -1,0 +1,28 @@
+name: Qualify PostgreSQL Ed25519
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/recognition-ed25519-qualification
+
+permissions:
+  contents: read
+
+jobs:
+  native-vectors:
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
+    timeout-minutes: 30
+    steps:
+      - name: Install runner build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential bison flex curl ca-certificates unzip perl pkg-config util-linux git
+          dpkg-query -W build-essential bison flex curl ca-certificates unzip perl pkg-config util-linux git
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and run native qualification
+        run: runuser -u nobody -- bash scripts/operator/qualify_postgres_ed25519_linux.sh
